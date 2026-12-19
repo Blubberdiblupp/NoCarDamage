@@ -22,7 +22,11 @@ Transport NCD_GetPlayerTransport(PlayerBase p)
 	}
 
 	EntityAI root = EntityAI.Cast(p.GetHierarchyRoot());
+#ifdef DAYZ_1_29
 	if (root && root != p && root.IsKindOf("Transport"))
+#else
+	if (root && root != p && (root.IsKindOf("Transport") || root.IsKindOf("MotorbikeScript")))
+#endif
 		return Transport.Cast(root);
 
 	return null;
@@ -229,6 +233,11 @@ bool NCD_ShouldBlockOccupantCrashDamage(PlayerBase player, int damageType, strin
 	if (!t)
 		return false;
 
+#ifndef DAYZ_1_29
+	MotorbikeScript bike = MotorbikeScript.Cast(t);
+	if (bike)
+		return bike.NCD_IsBikePlayerCrashProtected(player);
+#endif
 	return NCD_ShouldBlockCrewCrashDamage(t, t.GetType());
 }
 
@@ -237,7 +246,11 @@ bool NCD_IsVehicleRootEntity(EntityAI root)
 	if (!root)
 		return false;
 
+#ifdef DAYZ_1_29
 	if (root.IsKindOf("Transport") || root.IsKindOf("CarScript") || root.IsKindOf("BoatScript") || root.IsKindOf("HelicopterScript"))
+#else
+	if (root.IsKindOf("Transport") || root.IsKindOf("CarScript") || root.IsKindOf("BoatScript") || root.IsKindOf("HelicopterScript") || root.IsKindOf("MotorbikeScript"))
+#endif
 		return true;
 
 	if (root.IsKindOf("ExpansionVehicleBase") || root.IsKindOf("ExpansionVehicleHelicopterBase") || root.IsKindOf("ExpansionHelicopterScript"))
@@ -330,17 +343,26 @@ static array<string> NCD_GetDoorAnimSourceNames_W(string vt)
 
 	ref array<string> sources = new array<string>();
 
-	string path = "CfgVehicles " + vt + " AnimationSources";
-	if (g_Game && g_Game.ConfigIsExisting(path))
+	string vehicleClass = vt;
+	while (vehicleClass != "")
 	{
-		int c = g_Game.ConfigGetChildrenCount(path);
-		for (int i = 0; i < c; i++)
+		string classPath = "CfgVehicles " + vehicleClass;
+		string path = classPath + " AnimationSources";
+		if (g_Game && g_Game.ConfigIsExisting(path))
 		{
-			string child;
-			g_Game.ConfigGetChildName(path, i, child);
-			if (NCD_IsDoorLikeName(child))
-				sources.Insert(child);
+			int c = g_Game.ConfigGetChildrenCount(path);
+			for (int i = 0; i < c; i++)
+			{
+				string child;
+				g_Game.ConfigGetChildName(path, i, child);
+				if (NCD_IsDoorLikeName(child) && sources.Find(child) == -1)
+					sources.Insert(child);
+			}
 		}
+		string baseClass;
+		if (!g_Game || !g_Game.ConfigGetBaseName(classPath, baseClass) || baseClass == vehicleClass)
+			break;
+		vehicleClass = baseClass;
 	}
 
 	NCD_DoorAnimCache_W.Set(vt, sources);
@@ -381,6 +403,23 @@ bool NCD_IsAnyDoorOpen(Transport t)
 
 	string vt = t.GetType();
 
+	CarScript car = CarScript.Cast(t);
+	if (car)
+	{
+		for (int seat = 0; seat < car.CrewSize(); seat++)
+		{
+			string slot = car.GetDoorInvSlotNameFromSeatPos(seat);
+			if (slot == "")
+				continue;
+			int state = car.GetCarDoorsState(slot);
+			if (state == CarDoorState.DOORS_OPEN || state == CarDoorState.DOORS_MISSING)
+			{
+				NCD_SetDoorOpenCache(key, true);
+				return true;
+			}
+		}
+	}
+
 	array<string> sources = NCD_GetDoorAnimSourceNames_W(vt);
 	if (!sources)
 	{
@@ -408,6 +447,10 @@ bool NCD_IsAnyDoorOpen(Transport t)
 bool NCD_IsTransportFlipped(Transport t)
 {
 	if (!t) return false;
+#ifndef DAYZ_1_29
+	Motorbike bike = Motorbike.Cast(t);
+	if (bike) return bike.IsFallen();
+#endif
 
 	vector mat[4];
 	t.GetTransform(mat);
@@ -419,6 +462,15 @@ bool NCD_IsTransportFlipped(Transport t)
 void NCD_FlipTransportUpright(Transport t)
 {
 	if (!t) return;
+#ifndef DAYZ_1_29
+	Motorbike bike = Motorbike.Cast(t);
+	if (bike)
+	{
+		if (bike.CanPickUp())
+			bike.PickUp();
+		return;
+	}
+#endif
 
 	vector ori = t.GetOrientation();
 	ori[0] = 0;
@@ -434,16 +486,13 @@ void NCD_FlipTransportUpright(Transport t)
 modded class CarScript
 {
 	protected float m_NCD_AutoFlipTimer = 0;
-	protected float m_NCD_WaterCheckTimer = 0;
-	protected float m_NCD_WaterCheckInterval = 0.5;
-	protected bool m_NCD_WaterUnderwater = false;
-	protected float m_NCD_WaterEngineBefore = 0;
 	protected bool m_NCD_DoCrashDisable = false;
 	protected bool m_NCD_DoCrashSounds = false;
 	protected bool m_NCD_DoCrewCrashBlock = false;
 	protected int m_NCD_LastCrashCacheClearMS = 0;
 	protected int m_NCD_LastCrashIdleClearMS = 0;
 	protected bool m_NCD_RuntimeFlagsInit = false;
+	protected int m_NCD_RuntimeRulesRevision = -1;
 	protected bool m_NCD_HasRuntimeWork = false;
 	protected bool m_NCD_DoWaterProtection = false;
 	protected bool m_NCD_DoPassiveAutoFlip = false;
@@ -471,10 +520,11 @@ modded class CarScript
 
 	protected void NCD_InitRuntimeFlags()
 	{
-		if (m_NCD_RuntimeFlagsInit)
+		if (m_NCD_RuntimeFlagsInit && m_NCD_RuntimeRulesRevision == g_NCD_RuntimeRulesRevision)
 			return;
 
 		m_NCD_RuntimeFlagsInit = true;
+		m_NCD_RuntimeRulesRevision = g_NCD_RuntimeRulesRevision;
 
 		if (!g_Game || !g_Game.IsServer())
 			return;
@@ -521,7 +571,7 @@ modded class CarScript
 			jumpOutPlayer = PlayerBase.Cast(gotActionData.m_Player);
 			if (jumpOutPlayer && !NCD_IsEntityProtectionBypassed(this) && !NCD_IsEntityProtectionBypassed(jumpOutPlayer) && NCD_ShouldProtectJumpOutForPlayer(jumpOutPlayer))
 			{
-				if (jumpOutPlayer.NCD_ArmNoJumpDamageWindowKmh(NCD_GetVehicleSpeedKmh(this)))
+				if (jumpOutPlayer.NCD_ArmNoJumpDamageWindowKmh(Math.AbsFloat(gotActionData.m_Speed)))
 					return;
 			}
 		}
@@ -576,35 +626,48 @@ modded class CarScript
 	override void CheckContactCache()
 	{
 		NCD_InitRuntimeFlags();
+		if (m_ContactCache.Count() == 0)
+			return;
 		if (m_NCD_DoCrashDisable && NCD_IsCrashProtectionActive(this, NCD_GetVehicleTypeCached()))
 		{
-			if (g_Game)
+			for (int i = 0; i < m_ContactCache.Count(); i++)
 			{
-				int nowMS = g_Game.GetTime();
-				bool hasCrew = (CrewSize() > 0);
-				bool engineOn = EngineIsOn();
-				bool idle = (!hasCrew && !engineOn);
-
-				if (idle)
+				string zoneName = m_ContactCache.GetKey(i);
+#ifdef DAYZ_1_29
+				array<ref CarContactData> data = m_ContactCache[zoneName];
+#else
+				array<ref VehicleContactData> data = m_ContactCache[zoneName];
+#endif
+				if (!data || data.Count() == 0 || !data[0])
+					continue;
+#ifdef DAYZ_1_29
+				float impulse = data[0].impulse;
+#else
+				float impulse = data[0].m_Impulse;
+#endif
+				float dmg = Math.AbsInt(impulse * m_dmgContactCoef);
+				if (dmg < GameConstants.CARS_CONTACT_DMG_MIN)
+					continue;
+				if (dmg < GameConstants.CARS_CONTACT_DMG_THRESHOLD)
 				{
-					if ((nowMS - m_NCD_LastCrashIdleClearMS) >= 15000)
-					{
-						m_NCD_LastCrashIdleClearMS = nowMS;
-						m_ContactCache.Clear();
-					}
-					return;
+					SynchCrashLightSound(true);
 				}
-
-				if ((nowMS - m_NCD_LastCrashCacheClearMS) >= 4000)
+				else
 				{
-					m_NCD_LastCrashCacheClearMS = nowMS;
-					m_ContactCache.Clear();
+					float crewDmg = Math.AbsInt((impulse / dBodyGetMass(this)) * 1000 * m_dmgContactCoef);
+#ifdef DIAG_DEVELOPER
+					CrashDebugData.m_CrashDataPoint = new CrashDebugData();
+					CrashDebugData.m_CrashDataPoint.m_VehicleType = GetDisplayName();
+					CrashDebugData.m_CrashDataPoint.m_Zone = zoneName;
+					CrashDebugData.m_CrashDataPoint.m_Time = g_Game.GetTime();
+#endif
+					DamageCrew(crewDmg);
+					SynchCrashHeavySound(true);
 				}
 			}
-			else
-			{
-				m_ContactCache.Clear();
-			}
+			UpdateHeadlightState();
+			UpdateLights();
+			m_ContactCache.Clear();
 			return;
 		}
 
@@ -614,7 +677,7 @@ modded class CarScript
 	override void SynchCrashLightSound(bool play)
 	{
 		NCD_InitRuntimeFlags();
-		if (!m_NCD_DoCrashSounds && NCD_IsCrashProtectionActive(this, NCD_GetVehicleTypeCached()))
+		if (play && !m_NCD_DoCrashSounds && NCD_IsCrashProtectionActive(this, NCD_GetVehicleTypeCached()))
 			return;
 		super.SynchCrashLightSound(play);
 	}
@@ -622,7 +685,7 @@ modded class CarScript
 	override void SynchCrashHeavySound(bool play)
 	{
 		NCD_InitRuntimeFlags();
-		if (!m_NCD_DoCrashSounds && NCD_IsCrashProtectionActive(this, NCD_GetVehicleTypeCached()))
+		if (play && !m_NCD_DoCrashSounds && NCD_IsCrashProtectionActive(this, NCD_GetVehicleTypeCached()))
 			return;
 		super.SynchCrashHeavySound(play);
 	}
@@ -655,40 +718,9 @@ modded class CarScript
 		bool hasCrew = (CrewSize() > 0);
 
 		if (m_NCD_DoWaterProtection)
-		{
-			m_NCD_WaterCheckTimer += dt;
-			if (m_NCD_WaterCheckTimer >= m_NCD_WaterCheckInterval)
-			{
-				m_NCD_WaterCheckTimer = 0;
-				m_NCD_WaterUnderwater = (g_Game.GetWaterDepth(GetEnginePosWS()) > 0);
-				if (m_NCD_WaterUnderwater)
-				{
-					m_NCD_WaterEngineBefore = GetHealth("Engine", "Health");
-					m_NCD_WaterCheckInterval = 0.5;
-				}
-				else if (!hasCrew)
-				{
-					m_NCD_WaterCheckInterval = m_NCD_WaterCheckInterval + 1.0;
-					if (m_NCD_WaterCheckInterval > 30.0)
-						m_NCD_WaterCheckInterval = 30.0;
-				}
-				else
-				{
-					m_NCD_WaterCheckInterval = 0.5;
-				}
-			}
-		}
+			m_DrownTime = -dt;
 
 		super.OnUpdate(dt);
-
-		if (m_NCD_DoWaterProtection && m_NCD_WaterUnderwater)
-		{
-			float engineAfter = GetHealth("Engine", "Health");
-			if (engineAfter < m_NCD_WaterEngineBefore)
-				SetHealth("Engine", "Health", m_NCD_WaterEngineBefore);
-
-			m_DrownTime = 0;
-		}
 
 		if (m_NCD_DoPassiveAutoFlip)
 		{
@@ -714,6 +746,7 @@ modded class BoatScript
 {
 	protected float m_NCD_AutoFlipTimer = 0;
 	protected bool m_NCD_RuntimeFlagsInit = false;
+	protected int m_NCD_RuntimeRulesRevision = -1;
 	protected bool m_NCD_DoPassiveAutoFlip = false;
 	protected bool m_NCD_DoCrashDisable = false;
 	protected string m_NCD_VehicleTypeCached = "";
@@ -738,10 +771,11 @@ modded class BoatScript
 
 	protected void NCD_InitRuntimeFlags()
 	{
-		if (m_NCD_RuntimeFlagsInit)
+		if (m_NCD_RuntimeFlagsInit && m_NCD_RuntimeRulesRevision == g_NCD_RuntimeRulesRevision)
 			return;
 
 		m_NCD_RuntimeFlagsInit = true;
+		m_NCD_RuntimeRulesRevision = g_NCD_RuntimeRulesRevision;
 
 		if (!g_Game || !g_Game.IsServer())
 			return;
@@ -832,6 +866,7 @@ modded class HelicopterScript
 {
 	protected float m_NCD_AutoFlipTimer = 0;
 	protected bool m_NCD_RuntimeFlagsInit = false;
+	protected int m_NCD_RuntimeRulesRevision = -1;
 	protected bool m_NCD_DoPassiveAutoFlip = false;
 	protected bool m_NCD_DoCrashDisable = false;
 	protected string m_NCD_VehicleTypeCached = "";
@@ -856,10 +891,11 @@ modded class HelicopterScript
 
 	protected void NCD_InitRuntimeFlags()
 	{
-		if (m_NCD_RuntimeFlagsInit)
+		if (m_NCD_RuntimeFlagsInit && m_NCD_RuntimeRulesRevision == g_NCD_RuntimeRulesRevision)
 			return;
 
 		m_NCD_RuntimeFlagsInit = true;
+		m_NCD_RuntimeRulesRevision = g_NCD_RuntimeRulesRevision;
 
 		if (!g_Game || !g_Game.IsServer())
 			return;
@@ -958,89 +994,29 @@ modded class ActionGetOutTransport
 {
 	override void OnEndServer(ActionData action_data)
 	{
-		GetOutTransportActionData gotActionData = GetOutTransportActionData.Cast(action_data);
-		if (!gotActionData || !gotActionData.m_Player || !gotActionData.m_WasJumpingOut)
+		GetOutTransportActionData data = GetOutTransportActionData.Cast(action_data);
+		if (data && data.m_Player && data.m_Vehicle && (data.m_WasJumpingOut || data.m_WasJumpingOutAnim))
 		{
-			super.OnEndServer(action_data);
-			return;
-		}
-
-		PlayerBase jumpOutPlayer = PlayerBase.Cast(gotActionData.m_Player);
-		if (!jumpOutPlayer)
-		{
-			super.OnEndServer(action_data);
-			return;
-		}
-
-		if (jumpOutPlayer.NCD_IsNoJumpDamageActive())
-		{
-			jumpOutPlayer.OnJumpOutVehicleFinish(gotActionData.m_CarSpeed);
-			if (gotActionData.m_Car)
+			if (!NCD_IsEntityProtectionBypassed(data.m_Vehicle) && !NCD_IsEntityProtectionBypassed(data.m_Player))
 			{
-				CarScript activeCar;
-				if (Class.CastTo(activeCar, gotActionData.m_Car))
-					activeCar.ForceUpdateLightsEnd();
-			}
-			return;
-		}
-
-		if (jumpOutPlayer.NCD_ConsumeJumpOutVehicleDamageHandled())
-		{
-			jumpOutPlayer.OnJumpOutVehicleFinish(gotActionData.m_CarSpeed);
-			if (gotActionData.m_Car)
-			{
-				CarScript handledCar;
-				if (Class.CastTo(handledCar, gotActionData.m_Car))
-					handledCar.ForceUpdateLightsEnd();
-			}
-			return;
-		}
-
-		// Check bypasses first
-		if (gotActionData.m_Car && NCD_IsEntityProtectionBypassed(gotActionData.m_Car))
-		{
-			super.OnEndServer(action_data);
-			return;
-		}
-
-		if (NCD_IsEntityProtectionBypassed(jumpOutPlayer))
-		{
-			super.OnEndServer(action_data);
-			return;
-		}
-
-		// Check if jump protection is enabled for this player type
-		if (!NCD_ShouldProtectJumpOutForPlayer(jumpOutPlayer))
-		{
-			super.OnEndServer(action_data);
-			return;
-		}
-
-		// THE DECISION POINT:
-		// NCD_ArmNoJumpDamageWindowKmh() returns true if protection window was armed
-		// Returns false if speed is out of range or protection is disabled
-		float jumpSpeedKmh = NCD_GetJumpOutSpeedKmh(gotActionData.m_CarSpeed);
-		Transport jumpTransport = Transport.Cast(gotActionData.m_Car);
-		if (jumpTransport)
-			jumpSpeedKmh = NCD_GetVehicleSpeedKmh(jumpTransport);
-
-		bool armed = jumpOutPlayer.NCD_ArmNoJumpDamageWindowKmh(jumpSpeedKmh);
-		
-		if (armed)
-		{
-			jumpOutPlayer.OnJumpOutVehicleFinish(gotActionData.m_CarSpeed);
-			if (gotActionData.m_Car)
-			{
-				CarScript car;
-				if (Class.CastTo(car, gotActionData.m_Car))
-					car.ForceUpdateLightsEnd();
+				float speedKmh = Math.AbsFloat(data.m_Speed);
+				if (Boat.Cast(data.m_Vehicle))
+					speedKmh *= 3.6;
+				data.m_Player.NCD_ArmNoJumpDamageWindowKmh(speedKmh);
 			}
 		}
-		else
+		super.OnEndServer(action_data);
+	}
+
+	override void ApplyJumpOutDmg(ActionData action_data)
+	{
+		GetOutTransportActionData data = GetOutTransportActionData.Cast(action_data);
+		if (data && data.m_Player && data.m_Vehicle)
 		{
-			// Protection NOT active: apply vanilla jump damage exactly once
-			super.OnEndServer(action_data);
+			if (!NCD_IsEntityProtectionBypassed(data.m_Vehicle) && !NCD_IsEntityProtectionBypassed(data.m_Player) && data.m_Player.NCD_IsNoJumpDamageActive())
+				return;
 		}
+		super.ApplyJumpOutDmg(action_data);
 	}
 };
 
@@ -1151,6 +1127,67 @@ modded class PlayerBase
 	protected int m_NCD_JumpOutVehicleDamageHandledUntilMS = 0;
 	protected int m_NCD_LastFlipRpcMS = 0;
 
+#ifndef DAYZ_1_29
+	protected int m_NCD_LastBikeNonCrashShockMS = -10001;
+	protected int m_NCD_LastBikeUnconsciousLogMS = -3001;
+
+	bool NCD_ShouldSuppressBikeCrashUnconsciousness()
+	{
+		if (!g_Game || !g_Game.IsServer() || !IsAlive() || IsUnconscious() || GetCommand_Unconscious())
+			return false;
+		HumanCommandVehicle command = GetCommand_Vehicle();
+		if (!command)
+			return false;
+		MotorbikeScript bike = MotorbikeScript.Cast(command.GetTransport());
+		if (!bike || !bike.NCD_HasRecentBikeCollision() || !bike.NCD_IsBikePlayerCrashProtected(this))
+			return false;
+		int hitAge = g_Game.GetTime() - m_NCD_LastBikeNonCrashShockMS;
+		if (hitAge >= 0 && hitAge <= 10000)
+		{
+			if (GetHealth("", "Shock") <= PlayerConstants.CONSCIOUS_THRESHOLD)
+				return false;
+		}
+		return true;
+	}
+
+	void NCD_LogBikeCrashUnconsciousnessBlocked(string stage)
+	{
+		if (!g_Game || !g_Game.IsServer())
+			return;
+		int nowMS = g_Game.GetTime();
+		if (nowMS - m_NCD_LastBikeUnconsciousLogMS < 3000)
+			return;
+		m_NCD_LastBikeUnconsciousLogMS = nowMS;
+		Print("[NoCarDamage] Prevented motorcycle crash unconsciousness before " + stage);
+	}
+
+	override void CommandHandler(float pDt, int pCurrentCommandID, bool pCurrentCommandFinished)
+	{
+		if (m_ShouldBeUnconscious && NCD_ShouldSuppressBikeCrashUnconsciousness())
+		{
+			ModifiersManager modifiers = GetModifiersManager();
+			if (modifiers && modifiers.IsModifierActive(eModifiers.MDF_UNCONSCIOUSNESS))
+				modifiers.DeactivateModifier(eModifiers.MDF_UNCONSCIOUSNESS);
+			else
+				DayZPlayerSyncJunctures.SendPlayerUnconsciousness(this, false);
+			m_ShouldBeUnconscious = false;
+			NCD_LogBikeCrashUnconsciousnessBlocked("player command transition");
+		}
+		super.CommandHandler(pDt, pCurrentCommandID, pCurrentCommandFinished);
+	}
+
+	override void EEHitBy(TotalDamageResult damageResult, int damageType, EntityAI source, int component, string dmgZone, string ammo, vector modelPos, float speedCoef)
+	{
+		if (g_Game && damageResult && damageResult.GetHighestDamage("Shock") > 0)
+		{
+			if (damageType != DamageType.CUSTOM || !NCD_IsAttachmentCustomCrashDamage(ammo))
+				m_NCD_LastBikeNonCrashShockMS = g_Game.GetTime();
+		}
+		super.EEHitBy(damageResult, damageType, source, component, dmgZone, ammo, modelPos, speedCoef);
+	}
+
+#endif
+
 	override void EEDelete(EntityAI parent)
 	{
 		if (g_Game && g_Game.IsServer())
@@ -1251,7 +1288,11 @@ modded class PlayerBase
 			}
 		}
 
+#ifdef DAYZ_1_29
 		if (source && source.IsKindOf("Transport"))
+#else
+		if (source && (source.IsKindOf("Transport") || source.IsKindOf("MotorbikeScript")))
+#endif
 		{
 			if (NCD_IsEntityProtectionBypassed(source))
 				return super.EEOnDamageCalculated(damageResult, damageType, source, component, dmgZone, ammo, modelPos, speedCoef);
@@ -1380,7 +1421,11 @@ modded class ZombieBase
 {
 	override bool EEOnDamageCalculated(TotalDamageResult damageResult, int damageType, EntityAI source, int component, string dmgZone, string ammo, vector modelPos, float speedCoef)
 	{
+#ifdef DAYZ_1_29
 		if (source && source.IsKindOf("Transport"))
+#else
+		if (source && (source.IsKindOf("Transport") || source.IsKindOf("MotorbikeScript")))
+#endif
 		{
 			if (NCD_IsEntityProtectionBypassed(source))
 				return super.EEOnDamageCalculated(damageResult, damageType, source, component, dmgZone, ammo, modelPos, speedCoef);
@@ -1398,7 +1443,11 @@ modded class AnimalBase
 {
 	override bool EEOnDamageCalculated(TotalDamageResult damageResult, int damageType, EntityAI source, int component, string dmgZone, string ammo, vector modelPos, float speedCoef)
 	{
+#ifdef DAYZ_1_29
 		if (source && source.IsKindOf("Transport"))
+#else
+		if (source && (source.IsKindOf("Transport") || source.IsKindOf("MotorbikeScript")))
+#endif
 		{
 			if (NCD_IsEntityProtectionBypassed(source))
 				return super.EEOnDamageCalculated(damageResult, damageType, source, component, dmgZone, ammo, modelPos, speedCoef);

@@ -1,8 +1,9 @@
 static const string NCD_CFG_DIR  = "$profile:NoCarDamage";
 static const string NCD_CFG_PATH = "$profile:NoCarDamage\\NoCarDamage_Config.json";
-static const int NCD_CFG_VERSION = 22;
+static const int NCD_CFG_VERSION = 33;
 static const int NCD_RPC_FLIP = 4000971;
 static const int NCD_PRECRASH_CACHE_MS = 1000;
+static int g_NCD_RuntimeRulesRevision = 0;
 
 ref map<string, int> NCD_ToxicPresence = new map<string, int>();
 
@@ -813,6 +814,7 @@ NCD_VehicleOverride NCD_FindVehicleOverride(string className)
 
 void NCD_RebuildOverrideMap()
 {
+	g_NCD_RuntimeRulesRevision++;
 	if (!g_NCD_Cfg || !g_NCD_Cfg.VehicleOverrides)
 		return;
 
@@ -1444,6 +1446,9 @@ bool NCD_IsRealVehicleClass(string cls)
 
 	if (sim.IndexOf("car") != -1) return true;
 	if (sim.IndexOf("boat") != -1) return true;
+#ifndef DAYZ_1_29
+	if (sim.IndexOf("motorbike") != -1) return true;
+#endif
 	if (sim.IndexOf("helicopter") != -1) return true;
 	if (sim.IndexOf("air") != -1) return true;
 	return false;
@@ -1514,6 +1519,9 @@ void NCD_ScanVehiclesAndExtendConfig()
 		if (!NCD_IsRealVehicleClass(cls)) continue;
 
 		if (cls == "Transport" || cls == "Car" || cls == "Boat" || cls == "Helicopter") continue;
+#ifndef DAYZ_1_29
+		if (cls == "Motorbike" || cls == "MotorbikeScript") continue;
+#endif
 
 		if (NCD_MapGet(known, cls) == 1)
 			continue;
@@ -1634,12 +1642,8 @@ float NCD_GetRecentVehicleCrashSpeedKmh(Transport t)
 
 void NCD_InvalidateVehicleRuntimeFlags(Transport t)
 {
-	// No-op: CarScript/BoatScript/HelicopterScript types are from mods and not available at compile time.
-	// This means config reloads via NoCarDamageAPI.ReloadConfig() will NOT update runtime flags on already-spawned vehicles.
-	// Vehicles must be deleted and recreated to pick up new config values for:
-	// - DisableCrashDamage, DisableWaterDamage, AutoFlip, etc.
-	// Jump-out protection uses global config and works immediately on reload.
-	return;
+	if (t)
+		g_NCD_RuntimeRulesRevision++;
 }
 
 void NCD_CleanupPreCrashCache()
@@ -1733,7 +1737,10 @@ class NoCarDamageAPI
 		}
 		if (!g_NCD_BypassedEntities) g_NCD_BypassedEntities = new array<EntityAI>();
 		if (g_NCD_BypassedEntities.Find(entity) == -1)
+		{
 			g_NCD_BypassedEntities.Insert(entity);
+			g_NCD_RuntimeRulesRevision++;
+		}
 	}
 
 	static void RemoveBypass(EntityAI entity)
@@ -1746,7 +1753,10 @@ class NoCarDamageAPI
 		}
 		int idx = g_NCD_BypassedEntities.Find(entity);
 		if (idx != -1)
+		{
 			g_NCD_BypassedEntities.Remove(idx);
+			g_NCD_RuntimeRulesRevision++;
+		}
 	}
 
 	static bool IsEntityBypassed(EntityAI entity)
